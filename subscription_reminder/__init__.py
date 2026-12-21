@@ -16,6 +16,8 @@ def create_app(config_name):
     app = Flask(__name__)
     app.config.from_object(config_by_name[config_name])
     db.init_app(app)
+    from . import models
+
     migrate.init_app(app, db)
 
     from .auth.routes import auth_bp
