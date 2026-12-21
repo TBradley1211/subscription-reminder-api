@@ -4,7 +4,7 @@ from datetime import timezone
 from flask import Blueprint, jsonify, request
 from sqlalchemy.exc import IntegrityError
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
-from werkzeug.security import generate_password_hash
+from werkzeug.security import check_password_hash, generate_password_hash
 
 from ..extensions import db
 from ..models import User
@@ -91,3 +91,45 @@ def register():
         'email': user.email,
         'created_at': created_at.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'),
     }), 201
+
+
+@auth_bp.post('/login')
+def login():
+    try:
+        data = request.get_json()
+    except (BadRequest, UnsupportedMediaType):
+        data = None
+
+    if not isinstance(data, dict):
+        return jsonify({
+            'code': 'VALIDATION_ERROR',
+            'message': 'Invalid request body',
+            'errors': {'body': ['Request body must be a valid JSON object.']},
+        }), 400
+
+    errors = {}
+    email = data.get('email')
+    password = data.get('password')
+
+    if not isinstance(email, str) or not email.strip():
+        errors['email'] = ['Email is required and must be a nonempty string.']
+    if not isinstance(password, str) or not password:
+        errors['password'] = ['Password is required and must be a nonempty string.']
+
+    if errors:
+        return jsonify({
+            'code': 'VALIDATION_ERROR',
+            'message': 'Invalid request body',
+            'errors': errors,
+        }), 400
+
+    email = email.strip().lower()
+    user = User.query.filter_by(email=email).first()
+
+    if user is None or not check_password_hash(user.password_hash, password):
+        return jsonify({
+            'code': 'INVALID_CREDENTIALS',
+            'message': 'Invalid email or password',
+        }), 401
+
+    return jsonify({'message': 'Password verified successfully'}), 200
