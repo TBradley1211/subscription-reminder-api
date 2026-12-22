@@ -1,13 +1,13 @@
-from datetime import date, timezone
-from decimal import Decimal, InvalidOperation
+from datetime import timezone
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, abort, g, jsonify, request
 from sqlalchemy.exc import IntegrityError
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
 from ..auth.decorators import jwt_required
 from ..extensions import db
 from ..models import Subscription, User
+from .validators import validate_subscription_data, validation_error_response
 
 
 subscriptions_bp = Blueprint(
@@ -38,10 +38,42 @@ def serialize_subscription(subscription):
 @subscriptions_bp.get('')
 @jwt_required
 def list_subscriptions():
-    subscriptions = Subscription.query.filter_by(
-        user_id=g.current_user_id
-    ).order_by(Subscription.id).all()
-    return jsonify([serialize_subscription(row) for row in subscriptions]), 200
+    errors = {}
+    pagination = {}
+    for field, default in (('page', 1), ('per_page', 10)):
+        try:
+            value = int(request.args.get(field, str(default)))
+            if value <= 0 or (field == 'per_page' and value > 50):
+                raise ValueError
+            pagination[field] = value
+        except (ValueError, TypeError):
+            errors[field] = [
+                'Must be an integer between 1 and 50.'
+                if field == 'per_page'
+                else 'Must be a positive integer.'
+            ]
+
+    if errors:
+        return validation_error_response(errors)
+
+    page = pagination['page']
+    per_page = pagination['per_page']
+    query = Subscription.query.filter_by(user_id=g.current_user_id)
+    total = query.count()
+    pages = (total + per_page - 1) // per_page
+    offset = (page - 1) * per_page
+    subscriptions = (
+        query.order_by(Subscription.id).offset(offset).limit(per_page).all()
+        if offset < total else []
+    )
+
+    return jsonify({
+        'items': [serialize_subscription(row) for row in subscriptions],
+        'page': page,
+        'per_page': per_page,
+        'total': total,
+        'pages': pages,
+    }), 200
 
 
 @subscriptions_bp.get('/<int:subscription_id>')
@@ -49,10 +81,66 @@ def list_subscriptions():
 def get_subscription(subscription_id):
     subscription = db.session.get(Subscription, subscription_id)
     if subscription is None:
-        return jsonify({
-            'code': 'NOT_FOUND',
-            'message': 'Subscription not found',
-        }), 404
+        abort(404, description='Subscription not found')
+
+    if subscription.user_id != g.current_user_id:
+        abort(403, description='You do not have access to this subscription')
+
+    return jsonify(serialize_subscription(subscription)), 200
+
+
+@subscriptions_bp.delete('/<int:subscription_id>')
+@jwt_required
+def delete_subscription(subscription_id):
+    subscription = db.session.get(Subscription, subscription_id)
+    if subscription is None:
+        abort(404, description='Subscription not found')
+
+    if subscription.user_id != g.current_user_id:
+        abort(403, description='You do not have access to this subscription')
+
+    db.session.delete(subscription)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        raise
+
+    return '', 204
+
+
+@subscriptions_bp.patch('/<int:subscription_id>')
+@jwt_required
+def update_subscription(subscription_id):
+    subscription = db.session.get(Subscription, subscription_id)
+    if subscription is None:
+        abort(404, description='Subscription not found')
+
+    if subscription.user_id != g.current_user_id:
+        abort(403, description='You do not have access to this subscription')
+
+    try:
+        data = request.get_json()
+    except (BadRequest, UnsupportedMediaType):
+        data = None
+
+    if not isinstance(data, dict):
+        return validation_error_response({
+            'body': ['Request body must be a valid JSON object.']
+        })
+
+    changes, errors = validate_subscription_data(data, partial=True)
+    if errors:
+        return validation_error_response(errors)
+
+    for field, value in changes.items():
+        setattr(subscription, field, value)
+
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        raise
 
     return jsonify(serialize_subscription(subscription)), 200
 
@@ -66,70 +154,13 @@ def create_subscription():
         data = None
 
     if not isinstance(data, dict):
-        return jsonify({
-            'code': 'VALIDATION_ERROR',
-            'message': 'Invalid request body',
-            'errors': {'body': ['Request body must be a valid JSON object.']},
-        }), 400
+        return validation_error_response({
+            'body': ['Request body must be a valid JSON object.']
+        })
 
-    allowed = {
-        'service_name', 'amount', 'billing_date', 'billing_frequency',
-        'reminder_enabled', 'reminder_offset_days',
-    }
-    errors = {
-        field: ['This field cannot be supplied.']
-        for field in data if field not in allowed
-    }
-
-    service_name = data.get('service_name')
-    if not isinstance(service_name, str) or not 1 <= len(service_name.strip()) <= 120:
-        errors['service_name'] = ['Service name must be a string of 1 to 120 characters.']
-    else:
-        service_name = service_name.strip()
-
-    amount = data.get('amount')
-    try:
-        if isinstance(amount, bool) or not isinstance(amount, (str, int, float)):
-            raise ValueError
-        amount = Decimal(str(amount))
-        if (
-            not amount.is_finite()
-            or not Decimal('0') <= amount <= Decimal('99999999.99')
-            or amount != amount.quantize(Decimal('0.01'))
-        ):
-            raise ValueError
-    except (InvalidOperation, ValueError):
-        errors['amount'] = ['Amount must be between 0 and 99999999.99 with at most two decimal places.']
-
-    billing_date = data.get('billing_date')
-    try:
-        if not isinstance(billing_date, str):
-            raise ValueError
-        parsed_date = date.fromisoformat(billing_date)
-        if billing_date != parsed_date.isoformat():
-            raise ValueError
-        billing_date = parsed_date
-    except ValueError:
-        errors['billing_date'] = ['Billing date must be a valid date in YYYY-MM-DD format.']
-
-    frequency = data.get('billing_frequency')
-    if not isinstance(frequency, str) or frequency not in {'weekly', 'monthly', 'yearly'}:
-        errors['billing_frequency'] = ['Billing frequency must be weekly, monthly, or yearly.']
-
-    reminder_enabled = data.get('reminder_enabled', True)
-    if not isinstance(reminder_enabled, bool):
-        errors['reminder_enabled'] = ['Reminder enabled must be a boolean.']
-
-    offset = data.get('reminder_offset_days', 3)
-    if type(offset) is not int or not 0 <= offset <= 2147483647:
-        errors['reminder_offset_days'] = ['Reminder offset must be an integer between 0 and 2147483647.']
-
+    validated_data, errors = validate_subscription_data(data)
     if errors:
-        return jsonify({
-            'code': 'VALIDATION_ERROR',
-            'message': 'Invalid request body',
-            'errors': errors,
-        }), 400
+        return validation_error_response(errors)
 
     if db.session.get(User, g.current_user_id) is None:
         return jsonify({
@@ -138,13 +169,7 @@ def create_subscription():
         }), 401
 
     subscription = Subscription(
-        user_id=g.current_user_id,
-        service_name=service_name,
-        amount=amount,
-        billing_date=billing_date,
-        billing_frequency=frequency,
-        reminder_enabled=reminder_enabled,
-        reminder_offset_days=offset,
+        user_id=g.current_user_id, **validated_data
     )
     db.session.add(subscription)
     try:
