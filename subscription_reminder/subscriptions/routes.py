@@ -44,6 +44,19 @@ def list_subscriptions():
     return jsonify([serialize_subscription(row) for row in subscriptions]), 200
 
 
+@subscriptions_bp.get('/<int:subscription_id>')
+@jwt_required
+def get_subscription(subscription_id):
+    subscription = db.session.get(Subscription, subscription_id)
+    if subscription is None:
+        return jsonify({
+            'code': 'NOT_FOUND',
+            'message': 'Subscription not found',
+        }), 404
+
+    return jsonify(serialize_subscription(subscription)), 200
+
+
 @subscriptions_bp.post('')
 @jwt_required
 def create_subscription():
